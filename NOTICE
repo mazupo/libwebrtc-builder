@@ -1,9 +1,9 @@
 libwebrtc-builder
 Copyright 2025-2026 Tzu Huan Tai
 
-libwebrtc-arm64.tar.gz contains WebRTC and the third-party libraries compiled
-into libwebrtc.a, each under its own license. FFmpeg is built as a separate
-shared library and is not included.
+The release archives contain WebRTC and the third-party libraries compiled into
+libwebrtc.a (webrtc.lib on Windows), each under its own license. FFmpeg is built
+as a separate shared library and is not included.
 
 Each entry names the WebRTC source directory the code comes from. License
 texts that the entries refer to are reproduced at the end of this file.

@@ -13,8 +13,16 @@ on:
         description: "WebRTC branch to build (e.g. 8010). Leave empty to auto-detect."
         required: false
         type: string
+      platform:
+        description: "Platform to build. Scheduled and tag builds are always arm64."
+        required: false
+        default: arm64
+        type: choice
+        options:
+          - arm64
+          - windows-x64
       force:
-        description: "Build even if a release for that branch already exists."
+        description: "Build even if that branch is already released for the platform."
         required: false
         default: false
         type: boolean
@@ -34,6 +42,7 @@ jobs:
       version: ${{ steps.pick.outputs.version }}
       should_build: ${{ steps.pick.outputs.should_build }}
       publish: ${{ steps.pick.outputs.publish }}
+      platform: ${{ steps.pick.outputs.platform }}
 
     steps:
       - name: Resolve WebRTC branch
@@ -43,9 +52,11 @@ jobs:
           INPUT_BRANCH: ${{ inputs.webrtc_branch }}
           INPUT_FORCE: ${{ inputs.force }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          PLATFORM: ${{ inputs.platform || 'arm64' }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
 
           if [ "${{ github.event_name }}" = "push" ]; then
             # Tag push: build exactly what was tagged.
@@ -85,8 +96,10 @@ jobs:
           if [ "$PUBLISH" != "true" ]; then
             echo "::notice::Building $VERSION without publishing a release."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
-          elif [ "${INPUT_FORCE:-false}" != "true" ] && gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $VERSION already exists, nothing to do."
+          elif [ "${INPUT_FORCE:-false}" != "true" ] \
+            && gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null \
+              | grep -x "libwebrtc-$PLATFORM.tar.gz" >/dev/null; then
+            echo "Release $VERSION already has libwebrtc-$PLATFORM.tar.gz, nothing to do."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
             echo "should_build=true" >> "$GITHUB_OUTPUT"
@@ -94,7 +107,7 @@ jobs:
 
   build-and-release:
     needs: resolve-version
-    if: needs.resolve-version.outputs.should_build == 'true'
+    if: needs.resolve-version.outputs.should_build == 'true' && needs.resolve-version.outputs.platform == 'arm64'
     runs-on: ubuntu-latest
     env:
       WEBRTC_VERSION: ${{ needs.resolve-version.outputs.version }}
@@ -297,3 +310,145 @@ jobs:
           tag_name: ${{ env.WEBRTC_VERSION }}
           name: ${{ env.WEBRTC_VERSION }}
           files: libwebrtc-arm64.tar.gz
+
+  build-windows-x64:
+    needs: resolve-version
+    if: needs.resolve-version.outputs.should_build == 'true' && needs.resolve-version.outputs.platform == 'windows-x64'
+    # A library can only be linked by the MSVC toolset that built it or a newer one, so
+    # stay on the VS 2022 image; windows-latest and windows-2025 come with VS 2026.
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    env:
+      WEBRTC_VERSION: ${{ needs.resolve-version.outputs.version }}
+      # Use the installed Visual Studio instead of Google's internal toolchain package.
+      DEPOT_TOOLS_WIN_TOOLCHAIN: "0"
+      # Short path outside the workspace: some WebRTC paths come close to MAX_PATH.
+      WEBRTC_ROOT: 'C:\w'
+
+    steps:
+      - name: Configure git
+        run: |
+          # Must run before any checkout: CRLF breaks the shell scripts and WebRTC's own tools.
+          git config --global core.autocrlf false
+          git config --global core.filemode false
+          git config --global core.longpaths true
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Debugging Tools for Windows
+        shell: pwsh
+        run: |
+          # `gn gen` copies dbghelp.dll from here and fails without it.
+          $dll = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\dbghelp.dll"
+          if (-not (Test-Path $dll)) {
+            $sdk = Get-ItemProperty HKLM:\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\* |
+              Where-Object { $_.DisplayName -match "Windows Software Development Kit" -and $_.BundleCachePath } |
+              Sort-Object { [version]$_.DisplayVersion } -Descending | Select-Object -First 1
+            if (-not $sdk) { throw "Windows SDK installer not found" }
+            Start-Process $sdk.BundleCachePath -Wait `
+              -ArgumentList "/features", "OptionId.WindowsDesktopDebuggers", "/q", "/norestart"
+          }
+          if (-not (Test-Path $dll)) { throw "$dll is missing" }
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+
+      - name: Test Remote Connection
+        run: git ls-remote --exit-code https://webrtc.googlesource.com/src refs/branch-heads/$WEBRTC_VERSION
+
+      - name: Setup Depot Tools
+        run: |
+          mkdir -p "$WEBRTC_ROOT"
+          cd "$WEBRTC_ROOT"
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git
+          export PATH="$PWD/depot_tools:$PATH"
+          gclient --version
+          test -f depot_tools/python3_bin_reldir.txt
+          echo "$WEBRTC_ROOT\depot_tools" >> "$GITHUB_PATH"
+
+      - name: Clone WebRTC source
+        run: |
+          cd "$WEBRTC_ROOT"
+          # Same history-free sync as the arm64 job.
+          gclient config --name src --unmanaged https://webrtc.googlesource.com/src.git
+          gclient sync --nohooks --no-history --with_branch_heads \
+            --revision "src@refs/branch-heads/$WEBRTC_VERSION"
+          find src/resources -name '*.sha1' -delete
+          gclient runhooks
+
+      - name: Patch WebRTC
+        run: |
+          shopt -s nullglob
+          cd "$WEBRTC_ROOT/src"
+          for patch in "$GITHUB_WORKSPACE"/patches/*.sh; do
+            echo "Applying $(basename "$patch")"
+            bash "$patch"
+          done
+
+      - name: Configure WebRTC
+        run: |
+          cd "$WEBRTC_ROOT/src"
+          mkdir -p out/Release
+          # Written to a file because the quotes in --args do not survive gn.bat.
+          # use_custom_libcxx=false builds against the MSVC STL, so ordinary MSVC and
+          # clang-cl projects can link the library. The CRT is static (/MT).
+          cat > out/Release/args.gn <<'EOF'
+          target_os = "win"
+          target_cpu = "x64"
+          is_debug = false
+          symbol_level = 0
+          rtc_include_tests = false
+          rtc_use_h264 = true
+          use_rtti = true
+          use_custom_libcxx = false
+          rtc_build_tools = false
+          rtc_build_examples = false
+          is_component_build = false
+          is_component_ffmpeg = true
+          clang_use_chrome_plugins = false
+          EOF
+          gn gen out/Release
+
+      - name: Check third-party libraries
+        run: |
+          cd "$WEBRTC_ROOT/src"
+          export PATH="$PWD/third_party/ninja:$PATH"
+          python "$GITHUB_WORKSPACE/scripts/check_third_party.py" out/Release \
+            --archive obj/webrtc.lib \
+            --notice "$GITHUB_WORKSPACE/NOTICE" \
+            --output "$GITHUB_WORKSPACE/third_party_libs.txt"
+
+      - name: Build WebRTC
+        run: |
+          cd "$WEBRTC_ROOT/src"
+          third_party/ninja/ninja -C out/Release webrtc
+
+      - name: Organize Output
+        run: |
+          bash scripts/collect_headers.sh "$WEBRTC_ROOT/src" third_party_libs.txt include
+          mkdir -p lib
+          cp "$WEBRTC_ROOT/src/out/Release/obj/webrtc.lib" lib/
+
+      - name: Create release
+        run: tar -czf libwebrtc-windows-x64.tar.gz include lib LICENSE NOTICE
+
+      - name: Upload build artifact
+        if: needs.resolve-version.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: libwebrtc-${{ env.WEBRTC_VERSION }}-windows-x64
+          path: libwebrtc-windows-x64.tar.gz
+          retention-days: 1
+
+      - name: Upload Release to GitHub
+        if: needs.resolve-version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Only add the file: updating the release itself could mark an old branch as latest.
+          gh release view "$WEBRTC_VERSION" >/dev/null 2>&1 \
+            || gh release create "$WEBRTC_VERSION" --title "$WEBRTC_VERSION" --notes "" \
+              --target "$GITHUB_SHA" --latest=false
+          gh release upload "$WEBRTC_VERSION" libwebrtc-windows-x64.tar.gz --clobber
